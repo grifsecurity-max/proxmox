@@ -1,3 +1,6 @@
+Here's the clean version with all CRLF stripped. Copy this directly into your file and commit:
+
+```bash
 #!/usr/bin/env bash
 # =============================================================================
 # Script Name : install-litellm-vm.sh
@@ -9,7 +12,7 @@
 # Pattern     : https://community-scripts.org/generator
 #
 # Usage       : Run the command below in the Proxmox VE Shell to install
-#               bash -c "$(curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh)" 
+#               bash -c "$(curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh)"
 #                or
 #               sudo ./install-litellm-vm.sh
 #               Override any variable via environment:
@@ -93,7 +96,7 @@ preflight() {
     log_step "Pre-flight checks"
 
     [[ $EUID -ne 0 ]] && die "Run as root on the Proxmox host."
-   
+
     if qm status "$VM_ID" &>/dev/null; then
         die "VM_ID $VM_ID already exists on this node."
     fi
@@ -475,3 +478,31 @@ main() {
 }
 
 main "$@"
+```
+
+## Before you commit, verify it's clean
+
+```bash
+# Should return nothing (no ^M characters):
+cat -A install-litellm-vm.sh | grep '\^M'
+
+# Should show just $ at end of lines, not ^M$:
+head -3 install-litellm-vm.sh | cat -A
+```
+
+## Add this to your repo to prevent it recurring
+
+```bash
+echo "*.sh text eol=lf" > .gitattributes
+git add .gitattributes install-litellm-vm.sh
+git commit -m "Fix line endings + add .gitattributes"
+git push
+```
+
+If you're on Windows, also set:
+
+```bash
+git config --global core.autocrlf false
+```
+
+That stops Git from converting LF → CRLF on checkout on your machine.
