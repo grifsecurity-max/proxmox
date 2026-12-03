@@ -1,289 +1,147 @@
 #!/usr/bin/env bash
-# =============================================================================
-# Script Name : install-litellm-vm.sh
-# Author      : grifsecurity-max
-# Description : Provisions a Proxmox KVM VM (latest stable Debian), installs
-#               Docker, and deploys LiteLLM as an internal AI model proxy.
-#               Sized for a small home lab (< 5 users, 1-2 concurrent).
-#
-# Pattern     : https://community-scripts.org/generator
-#
-# Usage       : Run the command below in the Proxmox VE Shell to install
-#               bash -c "$(curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh)"
-#                or
-#               sudo ./install-litellm-vm.sh
-#               Override any variable via environment:
-#               sudo VM_ID=9010 VM_IP=192.168.1.200 ./install-litellm-vm.sh
-#
-# Prerequisites:
-#   - Proxmox VE host, running as root
-#   - A KVM-capable storage pool (local, local-lvm, zfs, etc.)
-#   - Outbound internet for the VM to pull packages/images
-# =============================================================================
 
-set -euo pipefail
+# Copyright (c) 2021-2026 community-scripts ORG
+# Author: thost96 (thost96) | michelroegl-brunner | MickLesk
+# License: MIT | https://github.com/community-scripts/ProxmoxVE/raw/main/LICENSE
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CONFIGURATION
-# ─────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# LiteLLM Docker VM - Creates a Virtual Machine with Docker + LiteLLM proxy
+# ==============================================================================
 
-VM_ID="${VM_ID:-9001}"
-VM_NAME="${VM_NAME:-litellm}"
+COMMUNITY_SCRIPTS_URL="${COMMUNITY_SCRIPTS_URL:-https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main}"
+source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/pve/vm-core.func")
+load_functions
 
-# Resources (overkill for LiteLLM but keeps the door open for future services)
-VM_CORES="${VM_CORES:-2}"
-VM_MEMORY="${VM_MEMORY:-2048}"       # MB
-VM_DISK="${VM_DISK:-16}"             # GB
+# ==============================================================================
+# SCRIPT VARIABLES
+# ==============================================================================
+APP="LiteLLM"
+APP_TYPE="vm"
+NSAPP="litellm-vm"
+var_os="debian"
+var_version="13"
+ARCH=$(dpkg --print-architecture)
 
-# Storage / network
-STORAGE_POOL="${STORAGE_POOL:-local}"
-VM_BRIDGE="${VM_BRIDGE:-vmbr0}"
+GEN_MAC=02:$(openssl rand -hex 5 | awk '{print toupper($0)}' | sed 's/\(..\)/\1:/g; s/.$//')
+RANDOM_UUID="$(cat /proc/sys/kernel/random/uuid)"
+METHOD=""
+DISK_SIZE="12G"
+USE_CLOUD_INIT="no"
+OS_TYPE=""
+OS_VERSION=""
+THIN="discard=on,ssd=1,"
+var_arm64="yes"
 
-# Static IP — leave blank for DHCP
-VM_IP="${VM_IP:-}"
-VM_NETMASK="${VM_NETMASK:-24}"
-VM_GATEWAY="${VM_GATEWAY:-}"
-VM_DNS="${VM_DNS:-}"                 # defaults to gateway if blank
-
-# Debian version (latest stable as of writing; bump as Debian releases)
-DEBIAN_VERSION="${DEBIAN_VERSION:-12}"
-declare -A DEBIAN_CODENAME=( [12]=bookworm [13]=trixie )
-DEBIAN_CODENOW="${DEBIAN_CODENAME[$DEBIAN_VERSION]:-bookworm}"
-DEBIAN_MIRROR="https://cloud.debian.org/images/cloud/${DEBIAN_CODENOW}/latest"
-
-# LiteLLM
+# ── LITELLM ──
 LITELLM_PORT="${LITELLM_PORT:-4000}"
 LITELLM_IMAGE="${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-latest}"
 LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-$(openssl rand -hex 32)}"
-
-# Provider API keys (optional — skip a provider by leaving blank)
+LITELLM_MAX_PARALLEL="${LITELLM_MAX_PARALLEL:-4}"
+LITELLM_REQUEST_TIMEOUT="${LITELLM_REQUEST_TIMEOUT:-120}"
 OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
 OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-}"
+# ─────────────
 
-# ─────────────────────────────────────────────────────────────────────────────
-# LOGGING
-# ─────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# ERROR HANDLING & CLEANUP
+# ==============================================================================
+set -e
+trap 'error_handler $LINENO "$BASH_COMMAND"' ERR
+trap cleanup EXIT
+trap 'post_update_to_api "failed" "130"' SIGINT
+trap 'post_update_to_api "failed" "143"' SIGTERM
+trap 'post_update_to_api "failed" "129"; exit 129' SIGHUP
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
-log_info()    { echo -e "${BLUE}[INFO]${NC}  $1"; }
-log_success() { echo -e "${GREEN}[  OK]${NC}  $1"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC}  $1"; }
-log_error()   { echo -e "${RED}[FAIL]${NC}  $1" >&2; }
-log_step()    { echo -e "\n${CYAN}━━━ $1 ${NC}"; }
-die()         { log_error "$1"; exit 1; }
+# ==============================================================================
+# OS SELECTION FUNCTIONS
+# ==============================================================================
+function select_os() {
+  if [[ "${VM_UNATTENDED:-0}" == "1" ]]; then
+    OS_CHOICE="${VM_OS_VERSION:-debian13}"
+  elif ! OS_CHOICE=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "SELECT OS" --radiolist \
+    "Choose Operating System for LiteLLM VM" 15 68 5 \
+    "debian13" "Debian 13 (Trixie) - Latest" ON \
+    "debian12" "Debian 12 (Bookworm) - Stable" OFF \
+    "ubuntu2604" "Ubuntu 26.04 LTS (Resolute)" OFF \
+    "ubuntu2404" "Ubuntu 24.04 LTS (Noble)" OFF \
+    "ubuntu2204" "Ubuntu 22.04 LTS (Jammy)" OFF \
+    3>&1 1>&2 2>&3); then
+    exit_script
+  fi
 
-# ─────────────────────────────────────────────────────────────────────────────
-# HELPERS
-# ─────────────────────────────────────────────────────────────────────────────
-
-SSH_KEY="/root/.ssh/litellm-install"
-SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o PasswordAuthentication=no)
-
-ssh_vm() {
-    # Run a command inside the VM as root
-    ssh ${SSH_OPTS[@]} "root@${VM_FINAL_IP}" "$@"
+  case $OS_CHOICE in
+  debian13)
+    OS_TYPE="debian"
+    OS_VERSION="13"
+    OS_CODENAME="trixie"
+    OS_DISPLAY="Debian 13 (Trixie)"
+    ;;
+  debian12)
+    OS_TYPE="debian"
+    OS_VERSION="12"
+    OS_CODENAME="bookworm"
+    OS_DISPLAY="Debian 12 (Bookworm)"
+    ;;
+  ubuntu2604)
+    OS_TYPE="ubuntu"
+    OS_VERSION="26.04"
+    OS_CODENAME="resolute"
+    OS_DISPLAY="Ubuntu 26.04 LTS"
+    ;;
+  ubuntu2404)
+    OS_TYPE="ubuntu"
+    OS_VERSION="24.04"
+    OS_CODENAME="noble"
+    OS_DISPLAY="Ubuntu 24.04 LTS"
+    ;;
+  ubuntu2204)
+    OS_TYPE="ubuntu"
+    OS_VERSION="22.04"
+    OS_CODENAME="jammy"
+    OS_DISPLAY="Ubuntu 22.04 LTS"
+    ;;
+  *)
+    msg_error "Unsupported OS '${OS_CHOICE}' (expected debian13, debian12, ubuntu2604, ubuntu2404 or ubuntu2204)"
+    exit 1
+    ;;
+  esac
+  echo -e "${OS}${BOLD}${DGN}Operating System: ${BGN}${OS_DISPLAY}${CL}"
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 0: PRE-FLIGHT
-# ─────────────────────────────────────────────────────────────────────────────
+function select_cloud_init() {
+  vm_prompt_cloud_init "root"
 
-preflight() {
-    log_step "Pre-flight checks"
-
-    [[ $EUID -ne 0 ]] && die "Run as root on the Proxmox host."
-
-    if qm status "$VM_ID" &>/dev/null; then
-        die "VM_ID $VM_ID already exists on this node."
-    fi
-
-    # Storage must support images / qcow2
-    if ! pvesm status | grep -q "^$STORAGE_POOL "; then
-        die "Storage pool '$STORAGE_POOL' not found. Run 'pvesm status'."
-    fi
-
-    # Bridge must exist
-    ip link show "$VM_BRIDGE" &>/dev/null || die "Bridge '$VM_BRIDGE' not found."
-
-    # KVM available
-    [[ -e /dev/kvm ]] || die "/dev/kvm not found. Is KVM enabled in BIOS?"
-
-    # curl for image download
-    command -v curl &>/dev/null || die "curl is required on the Proxmox host."
-
-    log_success "All pre-flight checks passed."
+  if [ "$OS_TYPE" = "ubuntu" ] && [ "$USE_CLOUD_INIT" != "yes" ]; then
+    USE_CLOUD_INIT="yes"
+    export CLOUDINIT_ENABLE="yes"
+    msg_warn "Ubuntu requires Cloud-Init - enabling it anyway"
+  fi
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 1: DOWNLOAD DEBIAN CLOUD IMAGE
-# ─────────────────────────────────────────────────────────────────────────────
-
-download_debian_image() {
-    log_step "Download Debian ${DEBIAN_VERSION} (${DEBIAN_CODENOW}) cloud image"
-
-    local img_dir="/var/lib/vz/images/debian"
-    local img_name="debian-${DEBIAN_VERSION}-genericcloud-amd64.qcow2"
-    local img_path="${img_dir}/${img_name}"
-    local img_url="${DEBIAN_MIRROR}/${img_name}"
-
-    mkdir -p "$img_dir"
-
-    if [[ -f "$img_path" ]]; then
-        log_info "Image already present: $img_path"
+function get_image_url() {
+  local arch=$(dpkg --print-architecture)
+  case $OS_TYPE in
+  debian)
+    if [ "$USE_CLOUD_INIT" = "yes" ]; then
+      echo "https://cloud.debian.org/images/cloud/${OS_CODENAME}/latest/debian-${OS_VERSION}-generic-${arch}.qcow2"
     else
-        log_info "Downloading from $img_url"
-        curl -fSL --progress-bar -o "$img_path" "$img_url" \
-            || die "Failed to download Debian image. Check connectivity or DEBIAN_VERSION."
-        log_info "Downloaded: $(du -h "$img_path" | cut -f1)"
+      echo "https://cloud.debian.org/images/cloud/${OS_CODENAME}/latest/debian-${OS_VERSION}-nocloud-${arch}.qcow2"
     fi
-
-    DEBIAN_IMG="$img_path"
-    DEBIAN_IMG_NAME="$img_name"
-    log_success "Debian image ready."
+    ;;
+  ubuntu)
+    echo "https://cloud-images.ubuntu.com/${OS_CODENAME}/current/${OS_CODENAME}-server-cloudimg-${arch}.img"
+    ;;
+  esac
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 2: CREATE VM
-# ─────────────────────────────────────────────────────────────────────────────
+# ── LITELLM ──
+# Build the YAML model_list block based on which keys are set
+function build_litellm_models() {
+  local models=""
 
-create_vm() {
-    log_step "Create VM ($VM_ID / $VM_NAME)"
-
-    # Generate a throwaway SSH key for cloud-init (so we can get in on first boot)
-    if [[ ! -f "$SSH_KEY" ]]; then
-        ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -C "litellm-install" -q
-        log_info "Generated ephemeral SSH key: $SSH_KEY"
-    fi
-
-    # Determine DNS
-    local dns="${VM_DNS:-$(grep -oP '(?<=nameserver ).*' /etc/resolv.conf | head -1)}"
-
-    # Create the VM (no disk yet — we import next)
-    qm create "$VM_ID" \
-        --name "$VM_NAME" \
-        --ostype l26 \
-        --cores "$VM_CORES" \
-        --memory "$VM_MEMORY" \
-        --net0 "virtio,bridge=$VM_BRIDGE" \
-        --scsihw virtio-scsi-single \
-        --boot "order=scsi0" \
-        --agent enabled=1 \
-        --serial0 socket
-
-    # Import the Debian cloud image as the system disk
-    qm importdisk "$VM_ID" "$DEBIAN_IMG" "$STORAGE_POOL" --format qcow2
-    qm set "$VM_ID" --scsi0 "${STORAGE_POOL}:vm-${VM_ID}-disk-0"
-
-    # Cloud-init drive
-    qm set "$VM_ID" --ide2 "${STORAGE_POOL}:cloudinit"
-    qm set "$VM_ID" --ciuser root
-    qm set "$VM_ID" --sshkeys "$SSH_KEY.pub"
-
-    # Network via cloud-init
-    if [[ -n "$VM_IP" ]]; then
-        local gw="${VM_GATEWAY:-$(echo "$VM_IP" | awk -F. '{print $1"."$2"."$3".1"}')}"
-        qm set "$VM_ID" --ipconfig0 "ip=${VM_IP}/${VM_NETMASK},gw=${gw}"
-        log_info "Static IP: ${VM_IP}/${VM_NETMASK} gw=${gw}"
-    else
-        qm set "$VM_ID" --ipconfig0 ip=dhcp
-        log_info "DHCP."
-    fi
-    qm set "$VM_ID" --nameserver "$dns"
-
-    # Boot
-    qm start "$VM_ID"
-    log_success "VM created and started."
-
-    # Clean up the downloaded image (it's imported into the disk now)
-    rm -f "$DEBIAN_IMG"
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 3: WAIT FOR SSH
-# ─────────────────────────────────────────────────────────────────────────────
-
-wait_for_ssh() {
-    log_step "Wait for VM to be reachable via SSH"
-
-    local retries=60
-    VM_FINAL_IP=""
-
-    if [[ -n "$VM_IP" ]]; then
-        VM_FINAL_IP="$VM_IP"
-    else
-        # DHCP — poll Proxmox for the assigned IP
-        for i in $(seq "$retries"); do
-            VM_FINAL_IP=$(qm guest "$VM_ID" ip-config 2>/dev/null | grep -oP 'ip=\K[0-9.]+' | head -1 || true)
-            if [[ -n "$VM_FINAL_IP" && "$VM_FINAL_IP" != "127.0.0.1" ]]; then
-                break
-            fi
-            sleep 3
-        done
-    fi
-
-    [[ -n "$VM_FINAL_IP" ]] || die "Could not determine VM IP after $((retries * 3))s."
-    log_info "VM IP: $VM_FINAL_IP"
-
-    # Wait for SSH to accept connections
-    for i in $(seq 40); do
-        if ssh ${SSH_OPTS[@]} "root@${VM_FINAL_IP}" "echo ready" 2>/dev/null | grep -q "ready"; then
-            log_success "SSH is up."
-            return 0
-        fi
-        sleep 3
-    done
-
-    die "SSH did not become available. Check: qm console $VM_ID"
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 4: INSTALL DOCKER
-# ─────────────────────────────────────────────────────────────────────────────
-
-install_docker() {
-    log_step "Install Docker (inside VM)"
-
-    ssh_vm 'bash -s' <<'REMOTE'
-set -euo pipefail
-
-apt-get update -qq
-apt-get install -y -qq ca-certificates curl gnupg lsb-release
-
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL "https://download.docker.com/linux/debian/gpg" \
-    | gpg --dearmor > /etc/apt/keyrings/docker.gpg
-chmod a+r /etc/apt/keyrings/docker.gpg
-
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-    https://download.docker.com/linux/debian $(lsb_release -cs) stable" \
-    > /etc/apt/sources.list.d/docker.list
-
-apt-get update -qq
-apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-
-systemctl enable --now docker
-
-# Sanity check
-docker --version
-docker info --format '{{.ServerVersion}}' | grep -q '.' && echo "Docker daemon OK"
-REMOTE
-
-    log_success "Docker installed."
-}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 5: DEPLOY LITELLM
-# ─────────────────────────────────────────────────────────────────────────────
-
-deploy_litellm() {
-    log_step "Deploy LiteLLM container"
-
-    # Build model_list YAML
-    local models=""
-
-    if [[ -n "$OPENAI_API_KEY" ]]; then
-        models+="  - model_name: gpt-4o
+  if [ -n "$OPENAI_API_KEY" ]; then
+    models+="  - model_name: gpt-4o
     litellm_params:
       model: openai/gpt-4o
       api_key: os.environ/OPENAI_API_KEY
@@ -298,10 +156,10 @@ deploy_litellm() {
       model: openai/gpt-3.5-turbo
       api_key: os.environ/OPENAI_API_KEY
 "
-    fi
+  fi
 
-    if [[ -n "$ANTHROPIC_API_KEY" ]]; then
-        models+="  - model_name: claude-sonnet
+  if [ -n "$ANTHROPIC_API_KEY" ]; then
+    models+="  - model_name: claude-sonnet
     litellm_params:
       model: anthropic/claude-sonnet-4-20250514
       api_key: os.environ/ANTHROPIC_API_KEY
@@ -311,167 +169,509 @@ deploy_litellm() {
       model: anthropic/claude-3-haiku-20240307
       api_key: os.environ/ANTHROPIC_API_KEY
 "
-    fi
+  fi
 
-    if [[ -n "$OLLAMA_BASE_URL" ]]; then
-        models+="  - model_name: local-llama
+  if [ -n "$OLLAMA_BASE_URL" ]; then
+    models+="  - model_name: local-llama
     litellm_params:
       model: ollama/llama3.1
       api_base: ${OLLAMA_BASE_URL}
 "
-    fi
+  fi
 
-    if [[ -z "$models" ]]; then
-        log_warn "No API keys provided. Writing a placeholder config."
-        models="  - model_name: gpt-4o-mini
+  if [ -z "$models" ]; then
+    models="  - model_name: gpt-4o-mini
     litellm_params:
       model: openai/gpt-4o-mini
       api_key: os.environ/OPENAI_API_KEY
 "
-    fi
+  fi
 
-    # Write files into the VM
-    ssh_vm "mkdir -p /opt/litellm"
+  echo "$models"
+}
+# ─────────────
 
-    ssh_vm "cat > /opt/litellm/litellm_config.yaml" <<EOF
+# ==============================================================================
+# SETTINGS FUNCTIONS
+# ==============================================================================
+function default_settings() {
+  vm_apply_machine_type "q35"
+  select_os
+  select_cloud_init
+
+  VMID=$(get_valid_nextid)
+  if [ "$ARCH" = "arm64" ]; then
+    CPU_TYPE=""
+  else
+    CPU_TYPE=" -cpu host"
+  fi
+  DISK_CACHE=""
+  DISK_SIZE="12G"
+  HN="litellm"
+  CORE_COUNT="2"
+  RAM_SIZE="4096"
+  BRG="vmbr0"
+  MAC="$GEN_MAC"
+  VLAN=""
+  MTU=""
+  START_VM="yes"
+  METHOD="default"
+
+  vm_echo_default_settings
+}
+
+function advanced_settings() {
+  METHOD="advanced"
+  select_os
+  select_cloud_init
+  vm_prompt_vmid "${VMID:-$(get_valid_nextid)}"
+  vm_prompt_machine_type "q35"
+  vm_prompt_disk_size "12G"
+  vm_prompt_disk_cache "none"
+  vm_prompt_hostname "litellm"
+  vm_prompt_cpu_model "host"
+  vm_prompt_cpu_cores "2"
+  vm_prompt_ram "4096"
+  vm_prompt_bridge "vmbr0"
+  vm_prompt_mac "$GEN_MAC"
+  vm_prompt_vlan
+  vm_prompt_mtu
+  vm_prompt_verbose "no"
+  vm_prompt_start_vm "yes"
+
+  if vm_confirm_advanced_settings "Ready to create a LiteLLM VM?"; then
+    echo -e "${CREATING}${BOLD}${DGN}Creating a LiteLLM VM using the above advanced settings${CL}"
+  else
+    header_info
+    echo -e "${ADVANCED}${BOLD}${RD}Using Advanced Settings${CL}"
+    advanced_settings
+  fi
+}
+
+# ==============================================================================
+# MAIN EXECUTION
+# ==============================================================================
+header_info
+
+vm_preflight
+
+vm_start_script "Use Default Settings?" 10 58
+post_to_api_vm
+
+# ==============================================================================
+# STORAGE SELECTION
+# ==============================================================================
+vm_select_storage "$HN"
+
+# ==============================================================================
+# PREREQUISITES
+# ==============================================================================
+vm_ensure_virt_customize
+$STD apt-get -qq install lsb-release dhcpcd-base -y 2>/dev/null || true
+
+# ==============================================================================
+# IMAGE DOWNLOAD
+# ==============================================================================
+msg_info "Retrieving the URL for the ${OS_DISPLAY} Qcow2 Disk Image"
+URL=$(get_image_url)
+CACHE_DIR="/var/lib/vz/template/cache"
+CACHE_FILE="$CACHE_DIR/$(basename "$URL")"
+mkdir -p "$CACHE_DIR"
+msg_ok "${CL}${BL}${URL}${CL}"
+
+MIN_IMAGE_BYTES=$((100 * 1024 * 1024))
+vm_fetch_image "$URL" "$CACHE_FILE" --cache --min-bytes "$MIN_IMAGE_BYTES" || exit 115
+
+# ==============================================================================
+# STORAGE TYPE DETECTION
+# ==============================================================================
+STORAGE_TYPE=$(pvesm status -storage "$STORAGE" | awk 'NR>1 {print $2}')
+case $STORAGE_TYPE in
+nfs | dir)
+  DISK_EXT=".qcow2"
+  DISK_REF="$VMID/"
+  DISK_IMPORT="--format qcow2"
+  THIN=""
+  ;;
+btrfs)
+  DISK_EXT=".raw"
+  DISK_REF="$VMID/"
+  DISK_IMPORT="--format raw"
+  FORMAT=",efitype=4m"
+  THIN=""
+  ;;
+*)
+  DISK_EXT=""
+  DISK_REF=""
+  DISK_IMPORT="--format raw"
+  ;;
+esac
+
+# ==============================================================================
+# IMAGE CUSTOMIZATION
+# ==============================================================================
+msg_info "Preparing ${OS_DISPLAY} image with Docker + LiteLLM"
+
+WORK_FILE=$(mktemp --suffix=.qcow2)
+cp "$CACHE_FILE" "$WORK_FILE"
+
+if [ "${USE_CLOUD_INIT:-no}" != "yes" ]; then
+  msg_info "Expanding the root filesystem to ${DISK_SIZE}"
+  vm_expand_image "$WORK_FILE" "$DISK_SIZE" || true
+fi
+
+export LIBGUESTFS_BACKEND_SETTINGS=dns=8.8.8.8,1.1.1.1
+
+DOCKER_PREINSTALLED="no"
+LITELLM_PREINSTALLED="no"
+
+# ── Install Docker + base packages ──
+msg_info "Installing base packages in image"
+if virt-customize -a "$WORK_FILE" --install qemu-guest-agent,curl,ca-certificates >/dev/null 2>&1; then
+  msg_ok "Installed base packages"
+
+  msg_info "Installing Docker (this may take 2-5 minutes)"
+  if virt-customize -q -a "$WORK_FILE" --run-command "curl -fsSL https://get.docker.com | sh" >/dev/null 2>&1 &&
+    virt-customize -q -a "$WORK_FILE" --run-command "systemctl enable docker" >/dev/null 2>&1; then
+    msg_ok "Installed Docker"
+
+    msg_info "Configuring Docker daemon"
+    virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/docker" >/dev/null 2>&1
+    virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/docker/daemon.json << EOF
+{
+  "storage-driver": "overlay2",
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF' >/dev/null 2>&1
+    DOCKER_PREINSTALLED="yes"
+    msg_ok "Configured Docker daemon"
+  else
+    msg_ok "Docker will be installed on first boot"
+  fi
+else
+  msg_ok "Packages will be installed on first boot"
+fi
+
+# ── LITELLM: Write config files into the image ──
+msg_info "Writing LiteLLM configuration"
+
+LITELLM_MODELS=$(build_litellm_models)
+
+virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /opt/litellm" >/dev/null 2>&1
+
+# Write the main config YAML
+virt-customize -q -a "$WORK_FILE" --run-command "cat > /opt/litellm/litellm_config.yaml" \
+  --upload <(cat <<LITELLMCFG
 model_list:
-${models}
+${LITELLM_MODELS}
 litellm_settings:
-  max_parallel_requests: 4
-  request_timeout: 120
+  max_parallel_requests: ${LITELLM_MAX_PARALLEL}
+  request_timeout: ${LITELLM_REQUEST_TIMEOUT}
   num_retries: 2
 
 general_settings:
   master_key: "${LITELLM_MASTER_KEY}"
-EOF
+LITELLMCFG
+) /opt/litellm/litellm_config.yaml >/dev/null 2>&1
 
-    ssh_vm "cat > /opt/litellm/.env" <<EOF
+# Write the .env file
+virt-customize -q -a "$WORK_FILE" --run-command "cat > /opt/litellm/.env" \
+  --upload <(cat <<LITELLMENV
 OPENAI_API_KEY=${OPENAI_API_KEY}
 ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-EOF
+LITELLMENV
+) /opt/litellm/.env >/dev/null 2>&1
 
-    ssh_vm "chmod 600 /opt/litellm/.env /opt/litellm/litellm_config.yaml"
+virt-customize -q -a "$WORK_FILE" --run-command "chmod 600 /opt/litellm/.env /opt/litellm/litellm_config.yaml" >/dev/null 2>&1
+msg_ok "LiteLLM config written"
 
-    # Pull and run the container
-    ssh_vm "docker rm -f litellm 2>/dev/null || true"
+# ── LITELLM: Create first-boot deployment script + service ──
+msg_info "Creating LiteLLM deployment service"
 
-    ssh_vm "docker run -d \
-        --name litellm \
-        --restart unless-stopped \
-        --env-file /opt/litellm/.env \
-        -v /opt/litellm/litellm_config.yaml:/app/litellm_config.yaml \
-        -p ${LITELLM_PORT}:${LITELLM_PORT} \
-        ${LITELLM_IMAGE} \
-        --config /app/litellm_config.yaml \
-        --port ${LITELLM_PORT} \
-        --host 0.0.0.0"
+virt-customize -q -a "$WORK_FILE" --run-command 'cat > /root/deploy-litellm.sh << "LITELLMSCRIPT"
+#!/bin/bash
+exec > /var/log/deploy-litellm.log 2>&1
+echo "[$(date)] Starting LiteLLM deployment"
 
-    # Wait for health
-    log_info "Waiting for LiteLLM to become healthy..."
-    for i in $(seq 30); do
-        local code
-        code=$(ssh_vm "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${LITELLM_PORT}/health" 2>/dev/null || echo "000")
-        if [[ "$code" == "200" || "$code" == "401" ]]; then
-            log_success "LiteLLM is healthy (HTTP $code)."
-            return 0
-        fi
-        sleep 2
-    done
+# Wait for Docker
+for i in {1..30}; do
+  docker info >/dev/null 2>&1 && break
+  sleep 2
+done
 
-    ssh_vm "docker logs --tail 40 litellm" || true
-    die "LiteLLM did not become healthy in 60s."
+if ! docker info >/dev/null 2>&1; then
+  echo "[$(date)] ERROR: Docker not available"
+  exit 1
+fi
+
+# Remove existing container if any
+docker rm -f litellm 2>/dev/null || true
+
+# Pull and run
+docker pull ghcr.io/berriai/litellm:main-latest
+
+docker run -d \
+  --name litellm \
+  --restart unless-stopped \
+  --env-file /opt/litellm/.env \
+  -v /opt/litellm/litellm_config.yaml:/app/litellm_config.yaml \
+  -p 4000:4000 \
+  ghcr.io/berriai/litellm:main-latest \
+  --config /app/litellm_config.yaml \
+  --port 4000 \
+  --host 0.0.0.0
+
+# Verify
+for i in {1..30}; do
+  STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4000/health 2>/dev/null)
+  if [ "$STATUS" = "200" ] || [ "$STATUS" = "401" ]; then
+    echo "[$(date)] LiteLLM is healthy (HTTP $STATUS)"
+    touch /root/.litellm-deployed
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "[$(date)] WARN: LiteLLM not healthy after 60s. Check: docker logs litellm"
+LITELLMSCRIPT
+chmod +x /root/deploy-litellm.sh' >/dev/null 2>&1
+
+virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/deploy-litellm.service << "LITELLMUNIT"
+[Unit]
+Description=Deploy LiteLLM Container on First Boot
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+ConditionPathExists=!/root/.litellm-deployed
+
+[Service]
+Type=oneshot
+ExecStart=/root/deploy-litellm.sh
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+LITELLMUNIT
+systemctl enable deploy-litellm.service' >/dev/null 2>&1
+
+# ── LITELLM: Also enable the container service (for restarts after first boot) ──
+virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/litellm.service << "LITELLMRUN"
+[Unit]
+Description=LiteLLM AI Model Proxy (Docker)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c "docker rm -f litellm 2>/dev/null; docker run -d --name litellm --restart unless-stopped --env-file /opt/litellm/.env -v /opt/litellm/litellm_config.yaml:/app/litellm_config.yaml -p 4000:4000 ghcr.io/berriai/litellm:main-latest --config /app/litellm_config.yaml --port 4000 --host 0.0.0.0"
+ExecStop=/bin/bash -c "docker rm -f litellm"
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+LITELLMRUN
+systemctl enable litellm.service' >/dev/null 2>&1
+
+LITELLM_PREINSTALLED="yes"
+msg_ok "LiteLLM services configured"
+
+# ── Finalize image (hostname, SSH config) ──
+msg_info "Finalizing image (hostname, SSH config)"
+vm_prepare_cloud_image "$WORK_FILE" "$HN" || true
+
+if [ "$USE_CLOUD_INIT" = "yes" ]; then
+  virt-customize -q -a "$WORK_FILE" --run-command "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config" >/dev/null 2>&1 || true
+  virt-customize -q -a "$WORK_FILE" --run-command "sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config" >/dev/null 2>&1 || true
+else
+  virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d" >/dev/null 2>&1 || true
+  virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf << EOF
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM
+EOF' >/dev/null 2>&1 || true
+  virt-customize -q -a "$WORK_FILE" --run-command "mkdir -p /etc/systemd/system/getty@tty1.service.d" >/dev/null 2>&1 || true
+  virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf << EOF
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM
+EOF' >/dev/null 2>&1 || true
+fi
+msg_ok "Finalized image"
+
+# ── First-boot fallback: Docker install script (if virt-customize failed) ──
+if [ "$DOCKER_PREINSTALLED" = "no" ]; then
+  if virt-customize -q -a "$WORK_FILE" --run-command 'cat > /root/install-docker.sh << "DOCKERSCRIPT"
+#!/bin/bash
+exec > /var/log/install-docker.log 2>&1
+echo "[$(date)] Starting Docker installation"
+
+for i in {1..30}; do
+  ping -c 1 8.8.8.8 >/dev/null 2>&1 && break
+  sleep 2
+done
+
+apt-get update
+apt-get install -y qemu-guest-agent curl ca-certificates
+curl -fsSL https://get.docker.com | sh
+systemctl enable docker
+systemctl start docker
+
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json << DAEMON
+{
+  "storage-driver": "overlay2",
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
 }
+DAEMON
+systemctl restart docker
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 6: PROXMOX FIREWALL (optional)
-# ─────────────────────────────────────────────────────────────────────────────
+touch /root/.docker-installed
+echo "[$(date)] Docker installation completed"
 
-configure_firewall() {
-    log_step "Proxmox firewall"
+# ── LITELLM: Run LiteLLM deploy after Docker is ready ──
+echo "[$(date)] Deploying LiteLLM..."
+/root/deploy-litellm.sh
+echo "[$(date)] LiteLLM deployment triggered"
+DOCKERSCRIPT
+chmod +x /root/install-docker.sh' >/dev/null 2>&1; then
 
-    qm set "$VM_ID" --firewall 1
+    virt-customize -q -a "$WORK_FILE" --run-command 'cat > /etc/systemd/system/install-docker.service << "DOCKERSERVICE"
+[Unit]
+Description=Install Docker and Deploy LiteLLM on First Boot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/root/.docker-installed
 
-    log_info "VM firewall enabled. Port ${LITELLM_PORT}/tcp is open on the VM NIC."
-    log_warn "If your Proxmox datacenter firewall is strict, add an ACCEPT rule:"
-    log_warn "  Datacenter → Firewall → Firewall Rules:"
-    log_warn "    ACCEPT | TCP | dst ${VM_FINAL_IP:-<vm-ip>}:${LITELLM_PORT}"
-    log_success "Firewall configured."
-}
+[Service]
+Type=oneshot
+ExecStart=/root/install-docker.sh
+RemainAfterExit=yes
+TimeoutStartSec=600
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 7: CLEANUP
-# ─────────────────────────────────────────────────────────────────────────────
+[Install]
+WantedBy=multi-user.target
+DOCKERSERVICE
+systemctl enable install-docker.service' >/dev/null 2>&1 || true
+  else
+    msg_warn "virt-customize failed for this image. After first boot, run manually:"
+    msg_warn "  curl -fsSL https://get.docker.com | sh && systemctl enable docker"
+    msg_warn "  /root/deploy-litellm.sh"
+  fi
+fi
 
-cleanup() {
-    # Remove ephemeral SSH key (optional — keep it if you want to re-run)
-    # rm -f "$SSH_KEY" "$SSH_KEY.pub"
-    log_info "Ephemeral SSH key kept at $SSH_KEY (delete if not needed)."
-}
+# Resize disk to target size
+msg_info "Resizing disk image to ${DISK_SIZE}"
+qemu-img resize "$WORK_FILE" "${DISK_SIZE}" >/dev/null 2>&1
+msg_ok "Resized disk image"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# SUMMARY
-# ─────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# VM CREATION
+# ==============================================================================
+msg_info "Creating LiteLLM VM shell"
 
-summary() {
-    local ip="${VM_FINAL_IP:-$VM_IP}"
+qm create $VMID -agent 1${MACHINE} -tablet 0 -localtime 1 -bios ovmf${CPU_TYPE} -cores $CORE_COUNT -memory $RAM_SIZE \
+  -name $HN -tags community-script,litellm -net0 virtio,bridge=$BRG,macaddr=$MAC$VLAN$MTU -onboot 1 -ostype l26 -scsihw virtio-scsi-pci >/dev/null
 
-    echo
-    echo "╔═══════════════════════════════════════════════════════════════════╗"
-    echo "║  ✓  LiteLLM is live — Proxmox VM + Docker                       ║"
-    echo "╚═══════════════════════════════════════════════════════════════════╝"
-    echo
-    echo "  VM          : $VM_ID  ($VM_NAME)"
-    echo "  OS          : Debian ${DEBIAN_VERSION} (${DEBIAN_CODENOW})"
-    echo "  Address     : ${ip}:${LITELLM_PORT}"
-    echo
-    echo "  ── Back-end systems point to ──"
-    echo "    Base URL  : http://${ip}:${LITELLM_PORT}/v1"
-    echo "    API Key   : ${LITELLM_MASTER_KEY}"
-    echo
-    echo "  Web UI      : http://${ip}:${LITELLM_PORT}/ui"
-    echo "  Health      : http://${ip}:${LITELLM_PORT}/health"
-    echo
-    echo "  ── Day-2 commands (from Proxmox host) ──"
-    echo "    qm console $VM_ID                              # serial console"
-    echo "    qm ssh $VM_ID                                  # quick SSH"
-    echo "    qm status $VM_ID                               # VM status"
-    echo
-    echo "  ── Inside the VM ──"
-    echo "    docker logs -f litellm                         # live logs"
-    echo "    docker restart litellm                         # restart"
-    echo "    nano /opt/litellm/litellm_config.yaml          # edit models"
-    echo
-    echo "  ── Update LiteLLM ──"
-    echo "    docker pull ${LITELLM_IMAGE}"
-    echo "    docker rm -f litellm && re-run the docker run command"
-    echo
-    echo "  ── Update OS packages ──"
-    echo "    apt update && apt upgrade -y && docker system prune -f"
-    echo
-    echo "╔═══════════════════════════════════════════════════════════════════╗"
-    echo "║  Done.                                                            ║"
-    echo "╚═══════════════════════════════════════════════════════════════════╝"
-}
+msg_ok "Created VM shell"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# MAIN
-# ─────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# DISK IMPORT
+# ==============================================================================
+vm_import_disk "$VMID" "$WORK_FILE" "$STORAGE" "${DISK_IMPORT#--format }" || exit 226
 
-main() {
-    echo "╔═══════════════════════════════════════════════════════════════════╗"
-    echo "║  LiteLLM → Proxmox VM (Debian ${DEBIAN_VERSION} + Docker)                      ║"
-    echo "║  Pattern: community-scripts.org                                     ║"
-    echo "╚═══════════════════════════════════════════════════════════════════╝"
+rm -f "$WORK_FILE"
 
-    preflight
-    download_debian_image
-    create_vm
-    wait_for_ssh
-    install_docker
-    deploy_litellm
-    configure_firewall
-    cleanup
-    summary
-}
+# ==============================================================================
+# VM CONFIGURATION
+# ==============================================================================
+msg_info "Attaching EFI and root disk"
 
-main "$@"
+qm set "$VMID" \
+  --efidisk0 "${STORAGE}:0,efitype=4m" \
+  --scsi0 "${VM_IMPORTED_DISK},${DISK_CACHE}${THIN%,}" \
+  --boot order=scsi0 \
+  --serial0 socket >/dev/null
+
+qm set $VMID --agent enabled=1 >/dev/null
+
+msg_ok "Attached EFI and root disk"
+
+set_description
+
+# Cloud-Init configuration
+msg_info "Configuring Cloud-Init"
+if vm_provision "$VMID"; then
+  msg_ok "Cloud-Init configured"
+else
+  msg_warn "VM created, but not provisioned"
+fi
+
+# Start VM
+if [ "$START_VM" == "yes" ]; then
+  msg_info "Starting LiteLLM VM"
+  $STD qm start $VMID
+  msg_ok "Started LiteLLM VM"
+fi
+
+# ==============================================================================
+# FINAL OUTPUT
+# ==============================================================================
+VM_IP=""
+if [ "$START_VM" == "yes" ]; then
+  set +e
+  for i in {1..10}; do
+    VM_IP=$(qm guest cmd "$VMID" network-get-interfaces 2>/dev/null |
+      jq -r '.[] | select(.name != "lo") | ."ip-addresses"[]? | select(."ip-address-type" == "ipv4") | ."ip-address"' 2>/dev/null |
+      grep -v "^127\." | head -1) || true
+    [ -n "$VM_IP" ] && break
+    sleep 3
+  done
+  set -e
+fi
+
+echo -e "\n${INFO}${BOLD}${GN}LiteLLM VM Configuration Summary:${CL}"
+echo -e "${TAB}${DGN}VM ID: ${BGN}${VMID}${CL}"
+echo -e "${TAB}${DGN}Hostname: ${BGN}${HN}${CL}"
+echo -e "${TAB}${DGN}OS: ${BGN}${OS_DISPLAY}${CL}"
+[ -n "$VM_IP" ] && echo -e "${TAB}${DGN}IP Address: ${BGN}${VM_IP}${CL}"
+
+echo -e "${TAB}${DGN}Docker: ${BGN}$([ "$DOCKER_PREINSTALLED" = "yes" ] && echo "Pre-installed" || echo "Installing on first boot")${CL}"
+
+# ── LITELLM summary ──
+echo -e "${TAB}${DGN}LiteLLM: ${BGN}$([ "$LITELLM_PREINSTALLED" = "yes" ] && echo "Configured, deploying on first boot" || echo "Manual setup required")${CL}"
+if [ -n "$VM_IP" ]; then
+  echo -e "${TAB}${DGN}Base URL: ${BGN}http://${VM_IP}:${LITELLM_PORT}/v1${CL}"
+else
+  echo -e "${TAB}${DGN}Base URL: ${BGN}http://<vm-ip>:${LITELLM_PORT}/v1${CL}"
+fi
+echo -e "${TAB}${DGN}Master Key: ${BGN}${LITELLM_MASTER_KEY}${CL}"
+echo -e "${TAB}${DGN}Web UI: ${BGN}http://<vm-ip>:${LITELLM_PORT}/ui${CL}"
+echo -e "${TAB}${DGN}Health: ${BGN}http://<vm-ip>:${LITELLM_PORT}/health${CL}"
+
+echo -e "${TAB}${YW}⚠️  Wait 2-4 minutes after boot for Docker + LiteLLM to start${CL}"
+echo -e "${TAB}${YW}⚠️  Check deployment: ${BL}cat /var/log/deploy-litellm.log${CL}"
+echo -e "${TAB}${YW}⚠️  Check container: ${BL}docker logs litellm${CL}"
+echo -e "${TAB}${YW}⚠️  Verify health: ${BL}curl http://<vm-ip>:${LITELLM_PORT}/health${CL}"
+
+# ── LITELLM: Day-2 commands ──
+echo -e "\n${INFO}${BOLD}${GN}Day-2 Commands (inside the VM):${CL}"
+echo -e "${TAB}docker logs -f litellm                        # live logs"
+echo -e "${TAB}docker restart litellm                      # restart container"
+echo -e "${TAB}nano /opt/litellm/litellm_config.yaml       # edit model list"
+echo -e "${TAB}docker pull ghcr.io/berriai/litellm:main-latest && docker restart litellm  # update"
+echo -e "${TAB}systemctl status litellm                    # service status"
+
+if [ "$USE_CLOUD_INIT" = "yes" ]; then
+  display_cloud_init_info "$VMID" "$HN" 2>/dev/null || true
+fi
+
+post_update_to_api "done" "none"
+msg_ok "Completed successfully!\n"
