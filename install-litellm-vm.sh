@@ -8,7 +8,10 @@
 #
 # Pattern     : https://community-scripts.org/generator
 #
-# Usage       : sudo ./install-litellm-vm.sh
+# Usage       : Run the command below in the Proxmox VE Shell to install
+#               bash -c "$(curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh)" 
+#                or
+#               sudo ./install-litellm-vm.sh
 #               Override any variable via environment:
 #               sudo VM_ID=9010 VM_IP=192.168.1.200 ./install-litellm-vm.sh
 #
