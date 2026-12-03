@@ -478,31 +478,3 @@ main() {
 }
 
 main "$@"
-```
-
-## Before you commit, verify it's clean
-
-```bash
-# Should return nothing (no ^M characters):
-cat -A install-litellm-vm.sh | grep '\^M'
-
-# Should show just $ at end of lines, not ^M$:
-head -3 install-litellm-vm.sh | cat -A
-```
-
-## Add this to your repo to prevent it recurring
-
-```bash
-echo "*.sh text eol=lf" > .gitattributes
-git add .gitattributes install-litellm-vm.sh
-git commit -m "Fix line endings + add .gitattributes"
-git push
-```
-
-If you're on Windows, also set:
-
-```bash
-git config --global core.autocrlf false
-```
-
-That stops Git from converting LF → CRLF on checkout on your machine.
