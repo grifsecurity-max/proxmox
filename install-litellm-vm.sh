@@ -90,8 +90,7 @@ preflight() {
     log_step "Pre-flight checks"
 
     [[ $EUID -ne 0 ]] && die "Run as root on the Proxmox host."
-    [[ ! -f /etc/pve/version ]] && die "Not a Proxmox VE host."
-
+   
     if qm status "$VM_ID" &>/dev/null; then
         die "VM_ID $VM_ID already exists on this node."
     fi
