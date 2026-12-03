@@ -11,12 +11,14 @@ Here's the clean version with all CRLF stripped. Copy this directly into your fi
 #
 # Pattern     : https://community-scripts.org/generator
 #
-# Usage       : Run the command below in the Proxmox VE Shell to install
-#               bash -c "$(curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh)"
-#                or
-#               sudo ./install-litellm-vm.sh
+# Usage       : In the Proxmox VE Shell:
+#               curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh | bash
+#               or:
+#               curl -fsSL https://raw.githubusercontent.com/grifsecurity-max/proxmox/main/install-litellm-vm.sh -o /tmp/install-litellm-vm.sh
+#               bash /tmp/install-litellm-vm.sh
+#
 #               Override any variable via environment:
-#               sudo VM_ID=9010 VM_IP=192.168.1.200 ./install-litellm-vm.sh
+#               VM_ID=9010 VM_IP=192.168.1.200 bash /tmp/install-litellm-vm.sh
 #
 # Prerequisites:
 #   - Proxmox VE host, running as root
