@@ -1,5 +1,3 @@
-Here's the clean version with all CRLF stripped. Copy this directly into your file and commit:
-
 ```bash
 #!/usr/bin/env bash
 # =============================================================================
